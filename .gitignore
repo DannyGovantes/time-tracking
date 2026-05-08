@@ -1,0 +1,38 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Generated export artifacts
+activities.csv
+summary.csv
+subtasks_created.csv
+transition_results.csv
+
+# Date-based run folders created by export command (e.g. 2026-04-27_2026-05-08)
+20??-??-??_20??-??-??/

@@ -1,0 +1,1 @@
+"""Jira activity automation CLI."""

@@ -1,0 +1,4 @@
+parent_key,category,summary,description,labels,subtask_issue_type
+ABC-123,issue,Investigate API timeout,Collect timeout logs from production and summarize root cause,backend,Sub-task
+ABC-123,improvement,Improve retry strategy,Update client retries and add jitter to avoid bursts,resilience,Sub-task
+ABC-456,user_story,Prepare release notes,Write customer-facing notes for the completed work,docs,Sub-task
