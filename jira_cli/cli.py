@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import csv
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -92,6 +94,26 @@ def classify_issue(issuetype_name: str) -> str:
     return "other"
 
 
+def _extract_comment_text(comment: Any) -> str:
+    """Extract plain text from a Jira ADF comment, if possible."""
+    if not comment:
+        return ""
+    if isinstance(comment, str):
+        return comment
+    if isinstance(comment, dict):
+        # Try ADF format
+        content = comment.get("content", [])
+        texts: List[str] = []
+        for node in content:
+            if isinstance(node, dict):
+                node_content = node.get("content", [])
+                for leaf in node_content:
+                    if isinstance(leaf, dict) and leaf.get("type") == "text":
+                        texts.append(leaf.get("text", ""))
+        return " ".join(texts).strip()
+    return str(comment)
+
+
 def sanitize_label(label: str) -> str:
     cleaned = label.strip().lower().replace(" ", "-")
     return "".join(ch for ch in cleaned if ch.isalnum() or ch in {"-", "_"})
@@ -134,13 +156,36 @@ class JiraClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
-        response = self.session.request(method, url, timeout=30, **kwargs)
-        if response.status_code >= 400:
+        max_attempts = 4
+        retryable_statuses = {429, 500, 502, 503, 504}
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self.session.request(method, url, timeout=30, **kwargs)
+            except requests.RequestException as exc:
+                if attempt >= max_attempts:
+                    raise RuntimeError(f"{method} {path} failed after retries: {exc}") from exc
+                time.sleep(min(2 ** (attempt - 1), 8))
+                continue
+
+            if response.status_code < 400:
+                if response.text:
+                    return response.json()
+                return {}
+
+            if response.status_code in retryable_statuses and attempt < max_attempts:
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    delay = min(int(retry_after), 30)
+                else:
+                    delay = min(2 ** (attempt - 1), 8)
+                time.sleep(delay)
+                continue
+
             msg = f"{method} {path} failed ({response.status_code}): {response.text[:400]}"
             raise RuntimeError(msg)
-        if response.text:
-            return response.json()
-        return {}
+
+        raise RuntimeError(f"{method} {path} failed after retries")
 
     def current_user(self) -> Dict[str, Any]:
         return self._request("GET", "/rest/api/3/myself")
@@ -323,6 +368,35 @@ class JiraClient:
             json={"transition": {"id": transition_id}},
         )
 
+    def get_worklogs(self, issue_key: str) -> List[Dict[str, Any]]:
+        """Get all work logs for a given issue."""
+        worklogs: List[Dict[str, Any]] = []
+        start_at = 0
+        page_size = 100
+
+        while True:
+            data = self._request(
+                "GET",
+                f"/rest/api/3/issue/{issue_key}/worklog",
+                params={"startAt": start_at, "maxResults": page_size},
+            )
+            batch = data.get("worklogs", [])
+            worklogs.extend(batch)
+            if not batch or start_at + len(batch) >= data.get("total", 0):
+                break
+            start_at += len(batch)
+
+        return worklogs
+
+    def get_worklogs_bulk(self, issue_ids: List[str]) -> List[Dict[str, Any]]:
+        """Get work logs for a list of **issue IDs** (POST /rest/api/3/worklog/list).
+        Note: this endpoint actually accepts worklog IDs, not issue IDs.
+        We fall back to a worklog ID approach or just return empty.
+        """
+        # This endpoint accepts worklog IDs, not issue IDs.
+        # We use it via worklog/updated flow or just return empty.
+        return []
+
 
 def find_transition_id(transitions: List[Dict[str, Any]], target_name: str) -> Optional[str]:
     normalized_target = normalize_status_name(target_name)
@@ -372,6 +446,7 @@ def _build_activity_rows(
 ) -> List[Dict[str, Any]]:
     """Process raw Jira issues into activity rows using explicit action criteria."""
     rows: List[Dict[str, Any]] = []
+    warnings_emitted = 0
 
     for issue in issues:
         key = issue.get("key", "")
@@ -383,8 +458,27 @@ def _build_activity_rows(
         assigned_by_me = False
         status_changed_by_me = False
 
-        comments = client.get_issue_comments(key)
-        changelog = client.get_issue_changelog(key)
+        try:
+            comments = client.get_issue_comments(key)
+        except Exception as exc:  # pylint: disable=broad-except
+            comments = []
+            if warnings_emitted < 5:
+                typer.secho(
+                    f"Warning: failed to load comments for {key}. Continuing without comments. Error: {exc}",
+                    fg=typer.colors.YELLOW,
+                )
+                warnings_emitted += 1
+
+        try:
+            changelog = client.get_issue_changelog(key)
+        except Exception as exc:  # pylint: disable=broad-except
+            changelog = []
+            if warnings_emitted < 5:
+                typer.secho(
+                    f"Warning: failed to load changelog for {key}. Continuing without changelog. Error: {exc}",
+                    fg=typer.colors.YELLOW,
+                )
+                warnings_emitted += 1
 
         commented_by_me = any(
             c.get("author", {}).get("accountId") == my_account_id
@@ -976,6 +1070,263 @@ def _process_transitions(
                 results.append({"issue_key": issue_key, "status": "failed", "detail": str(exc)})
 
     return results
+
+
+@app.command("time-report")
+def time_report(
+    from_date: Optional[str] = typer.Option(None, "--from-date", help="Start date (YYYY-MM-DD)."),
+    to_date: Optional[str] = typer.Option(None, "--to-date", help="End date (YYYY-MM-DD)."),
+    project: Optional[str] = typer.Option(None, "--project", help="Optional Jira project key filter."),
+    base_path: Optional[str] = typer.Option(None, "--base-path", help="Root folder to store exports."),
+    max_results: int = typer.Option(500, "--max-results", help="Max issues to inspect."),
+    interactive: bool = typer.Option(False, "--interactive", help="Wizard mode: prompt for all values."),
+    workers: int = typer.Option(10, "--workers", help="Number of parallel threads for fetching worklogs."),
+) -> None:
+    """
+    Export your logged work hours (work logs) by date range.
+
+    Finds issues you were involved with, then fetches work logs concurrently.
+    Outputs:
+      - Detailed CSV (one row per work log entry)
+      - Summary CSV (total hours per day)
+      - Total CSV (grand total)
+    """
+    from_date_str = _prompt_if_none(from_date, "From date (YYYY-MM-DD)")
+    to_date_str = _prompt_if_none(to_date, "To date (YYYY-MM-DD)")
+    start_date = parse_iso_date(from_date_str, "from-date")
+    end_date = parse_iso_date(to_date_str, "to-date")
+
+    if end_date < start_date:
+        typer.secho("to-date must be >= from-date", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+
+    run_path = _resolve_run_folder(base_path, start_date, end_date, interactive)
+
+    # ------------------------------------------------------------------ #
+    # Step 1: Find issues the user was involved with                     #
+    # ------------------------------------------------------------------ #
+    client = JiraClient(load_settings())
+    me = client.current_user()
+    my_account_id = me.get("accountId", "")
+    my_display_name = me.get("displayName", "")
+
+    end_date_plus_one = date.fromordinal(end_date.toordinal() + 1)
+
+    assigned_clause = (
+        "(assignee = currentUser() "
+        f'OR assignee WAS currentUser() DURING ("{start_date.isoformat()}","{end_date.isoformat()}"))'
+    )
+    comment_clause = (
+        "issue in commented("
+        f'"by currentUser() after {start_date.isoformat()} before {end_date_plus_one.isoformat()}"'
+        ")"
+    )
+    assigned_by_me_clause = (
+        f'assignee changed BY currentUser() DURING ("{start_date.isoformat()}","{end_date.isoformat()}")'
+    )
+    status_changed_clause = (
+        f'status changed BY currentUser() DURING ("{start_date.isoformat()}","{end_date.isoformat()}")'
+    )
+
+    activity_clause = (
+        f"({assigned_clause} OR {assigned_by_me_clause} OR {status_changed_clause} OR {comment_clause})"
+    )
+
+    jql_parts = [activity_clause]
+    if project:
+        jql_parts.append(f"project = {project}")
+    jql = " AND ".join(jql_parts) + " ORDER BY updated DESC"
+
+    typer.echo(f"Finding issues...")
+    issues = client.search_issues(
+        jql=jql,
+        fields=["summary", "issuetype", "project", "status"],
+        max_results=max_results,
+    )
+    total_issues = len(issues)
+    typer.echo(f"Found {total_issues} issues to check for work logs")
+
+    if not issues:
+        typer.secho("No issues found. Try a wider date range.", fg=typer.colors.YELLOW)
+        raise typer.Exit(code=0)
+
+    # ------------------------------------------------------------------ #
+    # Step 2: Concurrently fetch worklogs for each issue                 #
+    # ------------------------------------------------------------------ #
+    # Pre-build issue field cache
+    issue_fields: Dict[str, Dict[str, str]] = {}
+    issue_keys: List[str] = []
+    for issue in issues:
+        key = issue.get("key", "")
+        if not key:
+            continue
+        issue_keys.append(key)
+        flds = issue.get("fields", {})
+        issue_fields[key] = {
+            "summary": flds.get("summary", ""),
+            "issue_type": (flds.get("issuetype") or {}).get("name", ""),
+            "project": (flds.get("project") or {}).get("key", ""),
+            "status": (flds.get("status") or {}).get("name", ""),
+        }
+
+    # Shared result list (thread-safe via append)
+    all_found: List[Dict[str, Any]] = []
+    processed_count = 0
+
+    def _fetch_key_worklogs(issue_key: str) -> List[Dict[str, Any]]:
+        """Fetch and filter worklogs for a single issue key."""
+        results: List[Dict[str, Any]] = []
+        try:
+            wls = client.get_worklogs(issue_key)
+        except Exception:
+            return results
+
+        fields = issue_fields.get(issue_key, {})
+        for wl in wls:
+            author = wl.get("author", {}) or {}
+            if author.get("accountId") != my_account_id:
+                continue
+            started_raw = wl.get("started", "")
+            if not started_raw:
+                continue
+            try:
+                started_dt = parse_jira_datetime(started_raw)
+                started_date = started_dt.date()
+            except (ValueError, TypeError):
+                continue
+            if not (start_date <= started_date <= end_date):
+                continue
+            time_sec = wl.get("timeSpentSeconds", 0) or 0
+            results.append(
+                {
+                    "issue_key": issue_key,
+                    "summary": fields.get("summary", ""),
+                    "issue_type": fields.get("issue_type", ""),
+                    "project": fields.get("project", ""),
+                    "status": fields.get("status", ""),
+                    "started": started_raw,
+                    "started_date": started_date.isoformat(),
+                    "time_spent_seconds": time_sec,
+                    "time_spent_hours": round(time_sec / 3600.0, 2),
+                    "description": _extract_comment_text(wl.get("comment", "")),
+                    "author": my_display_name,
+                }
+            )
+        return results
+
+    with typer.progressbar(
+        length=len(issue_keys),
+        label="Fetching worklogs",
+        item_show_func=lambda k: k or "",
+    ) as bar:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(_fetch_key_worklogs, key): key for key in issue_keys
+            }
+            for future in as_completed(futures):
+                key = futures[future]
+                try:
+                    batch = future.result()
+                    all_found.extend(batch)
+                except Exception:
+                    pass
+                bar.update(1, key)
+
+    detail_rows = all_found
+    typer.echo(f"Found {len(detail_rows)} work log entries by you across {total_issues} issues")
+
+    if not detail_rows:
+        typer.secho(
+            f"No work logs found for you ({my_display_name}) in this date range.",
+            fg=typer.colors.YELLOW,
+        )
+        raise typer.Exit(code=0)
+
+    # ------------------------------------------------------------------ #
+    # Step 3: Write outputs                                              #
+    # ------------------------------------------------------------------ #
+    detail_rows.sort(key=lambda r: (r["started_date"], r["issue_key"]))
+
+    detail_fieldnames = [
+        "started_date",
+        "issue_key",
+        "project",
+        "summary",
+        "issue_type",
+        "status",
+        "time_spent_hours",
+        "time_spent_seconds",
+        "description",
+        "author",
+    ]
+    detail_path = run_path / "time_details.csv"
+    _write_csv(detail_path, detail_fieldnames, detail_rows)
+
+    # Build summary per day
+    by_day: Dict[str, Dict[str, Any]] = {}
+    for row in detail_rows:
+        day = row["started_date"]
+        if day not in by_day:
+            by_day[day] = {"date": day, "total_hours": 0.0, "total_seconds": 0, "entry_count": 0}
+        by_day[day]["total_hours"] += row["time_spent_hours"]
+        by_day[day]["total_seconds"] += row["time_spent_seconds"]
+        by_day[day]["entry_count"] += 1
+
+    summary_rows = sorted(by_day.values(), key=lambda r: r["date"])
+    grand_total_hours = sum(r["total_hours"] for r in summary_rows)
+    grand_total_seconds = sum(r["total_seconds"] for r in summary_rows)
+
+    summary_fieldnames = ["date", "total_hours", "total_seconds", "entry_count"]
+    summary_path = run_path / "time_summary.csv"
+    _write_csv(summary_path, summary_fieldnames, summary_rows)
+
+    total_rows = [
+        {
+            "period": f"{start_date.isoformat()} to {end_date.isoformat()}",
+            "total_hours": round(grand_total_hours, 2),
+            "total_seconds": grand_total_seconds,
+            "total_entries": len(detail_rows),
+            "days_with_time": len(summary_rows),
+        }
+    ]
+    total_fieldnames = ["period", "total_hours", "total_seconds", "total_entries", "days_with_time"]
+    total_path = run_path / "time_total.csv"
+    _write_csv(total_path, total_fieldnames, total_rows)
+
+    # Save session metadata
+    save_session(
+        run_path,
+        {
+            "from_date": start_date.isoformat(),
+            "to_date": end_date.isoformat(),
+            "project": project,
+            "account_id": my_account_id,
+            "display_name": my_display_name,
+            "jira_base_url": client.base_url,
+            "exported_at": datetime.now().isoformat(),
+            "total_worklogs": len(detail_rows),
+            "grand_total_hours": round(grand_total_hours, 2),
+        },
+    )
+
+    # Console output
+    typer.secho(f"\n{'='*55}", fg=typer.colors.CYAN)
+    typer.secho(f"  TIME REPORT: {start_date.isoformat()} to {end_date.isoformat()}", fg=typer.colors.CYAN, bold=True)
+    typer.secho(f"{'='*55}", fg=typer.colors.CYAN)
+
+    for sr in summary_rows:
+        typer.echo(f"  {sr['date']}: {sr['total_hours']:.2f}h ({sr['entry_count']} entries)")
+
+    typer.secho(f"  {'='*40}", fg=typer.colors.CYAN)
+    typer.secho(f"  TOTAL: {grand_total_hours:.2f} hours ({grand_total_seconds} seconds)", fg=typer.colors.GREEN, bold=True)
+    typer.secho(f"  Across {len(summary_rows)} day(s), {len(detail_rows)} work log entries", fg=typer.colors.GREEN)
+    typer.secho(f"{'='*60}\n", fg=typer.colors.CYAN)
+
+    typer.secho(f"Files written:", fg=typer.colors.CYAN)
+    typer.echo(f"  Details: {detail_path}")
+    typer.echo(f"  Summary: {summary_path}")
+    typer.echo(f"  Total:   {total_path}")
+    typer.secho(f"\n-> {run_path}", fg=typer.colors.GREEN)
 
 
 if __name__ == "__main__":

@@ -87,8 +87,51 @@ If your workflow uses different names than In Progress/Done:
 python -m jira_cli transition-subtasks --in created_subtasks.csv --in-progress-name "Doing" --done-name "Closed"
 ```
 
+## 6) Time Report — Export logged work hours
+
+```powershell
+python -m jira_cli time-report --from-date 2026-07-01 --to-date 2026-07-15
+```
+
+Optional project filter:
+
+```powershell
+python -m jira_cli time-report --from-date 2026-07-01 --to-date 2026-07-15 --project INNOVA
+```
+
+Interactive wizard mode:
+
+```powershell
+python -m jira_cli time-report --interactive
+```
+
+### What it does
+
+1. Finds issues you were involved with in the date range.
+2. Fetches **work logs** (time entries) for each issue.
+3. Filters work logs by you and by the date range.
+4. Outputs three CSV files in the run folder:
+
+| File | Description |
+|---|---|
+| `time_details.csv` | One row per work log entry (issue, date, hours, description) |
+| `time_summary.csv` | Total hours per day |
+| `time_total.csv` | Grand total across the period |
+
+### Console output
+
+```
+  2026-07-22: 9.00h (4 entries)
+  2026-07-23: 9.00h (10 entries)
+  2026-07-24: 9.00h (6 entries)
+  ========================================
+  TOTAL: 27.00 hours (97200 seconds)
+  Across 3 day(s), 20 work log entries
+```
+
 ## Notes
 
 - Jira transitions are workflow-dependent. The command automatically discovers allowed transitions for each issue.
 - CSV files are written in UTF-8 with BOM so Excel opens them cleanly on Windows.
-- Make sure you have permissions to browse, create issues, and transition issues.
+- Make sure you have permissions to browse, create issues, transition issues, and view work logs.
+- Time report uses native Jira work logs. If your company uses **Tempo** instead, this will not work — you'd need a separate Tempo API token.
